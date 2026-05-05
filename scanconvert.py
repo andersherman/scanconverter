@@ -4,6 +4,8 @@
 from __future__ import annotations
 
 import argparse
+import dataclasses
+import json
 import math
 import sys
 import zipfile
@@ -43,6 +45,29 @@ def _resolve_inputs(prefix: str, suffixes: tuple[str, ...]) -> list[Path]:
         msg = "missing input file(s):\n  " + "\n  ".join(str(p) for p in missing)
         raise SystemExit(msg)
     return paths
+
+
+def _discover_inputs(out_dir: Path, basename: str) -> list[Path]:
+    """Auto-discover .vscanset files inside ``out_dir``.
+
+    Prefers the standard 3-angle compound triplet (matching the prefix's
+    basename) when fully present; otherwise falls back to any
+    ``*tissue.vscanset`` file in the directory (covers single non-compounded
+    acquisitions and zips whose inner basename differs from the prefix, e.g.
+    sector data).
+    """
+    triplet = [out_dir / (basename + s) for s in DEFAULT_SUFFIXES]
+    if all(p.is_file() for p in triplet):
+        return triplet
+
+    matches = sorted(out_dir.glob("*tissue.vscanset"))
+    if not matches:
+        raise SystemExit(
+            f"no .vscanset files found in {out_dir} "
+            f"(looked for compound triplet with basename {basename!r} "
+            f"and *tissue.vscanset)"
+        )
+    return matches
 
 
 def _extract_zip(zip_path: Path, dest_dir: Path) -> None:
@@ -90,6 +115,49 @@ def _resolve_resolution(
     return (width or 512), (height or 512), False
 
 
+def _build_metadata(
+    prefix: str,
+    sets: list[ScanSet],
+    paths: list[Path],
+    grid,
+    width: int,
+    height: int,
+    fps: float,
+    n_frames: int,
+    fill_height: bool,
+) -> dict:
+    return {
+        "prefix": prefix,
+        "n_inputs": len(sets),
+        "compounded": len(sets) > 1,
+        "n_output_frames": n_frames,
+        "fps": fps,
+        "resolution": {"width_px": width, "height_px": height},
+        "grid": {
+            "x_min_m": grid.x_min,
+            "x_max_m": grid.x_max,
+            "y_min_m": grid.y_min,
+            "y_max_m": grid.y_max,
+            "fill_height": fill_height,
+        },
+        "inputs": [
+            {
+                "source": str(p),
+                "n_frames": int(s.frames.shape[0]),
+                "n_beams": int(s.geometry.n_beams),
+                "n_samples": int(s.geometry.n_samples),
+                "timestamp_first": float(s.timestamps[0]) if len(s.timestamps) else None,
+                "timestamp_last": float(s.timestamps[-1]) if len(s.timestamps) else None,
+                "geometry": {
+                    **dataclasses.asdict(s.geometry),
+                    "tilt_deg": math.degrees(s.geometry.tilt),
+                },
+            }
+            for s, p in zip(sets, paths)
+        ],
+    }
+
+
 def main(argv: list[str] | None = None) -> int:
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument(
@@ -111,8 +179,10 @@ def main(argv: list[str] | None = None) -> int:
         help="frame rate for mp4 output (default: derived from .vscanset frame timestamps)",
     )
     p.add_argument(
-        "--suffixes", nargs=3, metavar=("S0", "S1", "S2"), default=list(DEFAULT_SUFFIXES),
-        help="three filename suffixes appended to the prefix (default: vscanset compound 0/1/2)",
+        "--suffixes", nargs="+", metavar="SUFFIX", default=None,
+        help="filename suffixes appended to the prefix to locate inputs. "
+             "Default: auto-discover (compound triplet if all 3 present, "
+             "otherwise any <prefix>*tissue.vscanset files).",
     )
     p.add_argument(
         "--from-mp4", nargs="?", const="AUTO", default=None, metavar="PATH",
@@ -134,7 +204,10 @@ def main(argv: list[str] | None = None) -> int:
     _extract_zip(zip_path, out_dir)
 
     internal_prefix = str(out_dir / basename)
-    paths = _resolve_inputs(internal_prefix, tuple(args.suffixes))
+    if args.suffixes is None:
+        paths = _discover_inputs(out_dir, basename)
+    else:
+        paths = _resolve_inputs(internal_prefix, tuple(args.suffixes))
     width, height, fill_height = _resolve_resolution(
         args.prefix, args.width, args.height, args.from_mp4,
     )
@@ -142,11 +215,17 @@ def main(argv: list[str] | None = None) -> int:
     print(f"loading {len(paths)} files...", file=sys.stderr)
     sets = [parse_vscanset(p_) for p_ in paths]
     for s in sets:
+        g = s.geometry
+        kind = "linear" if g.linear else "curved"
+        if g.linear:
+            extent = f"width={g.width*1000:.2f}mm"
+        else:
+            extent = f"aperture={math.degrees(g.width):.2f}deg"
         print(
-            f"  {s.source.name}: frames={s.frames.shape[0]} "
-            f"tilt={math.degrees(s.geometry.tilt):+.2f}deg "
-            f"depth={s.geometry.depth_start*1000:.2f}-{s.geometry.depth_end*1000:.2f}mm "
-            f"width={s.geometry.width*1000:.2f}mm",
+            f"  {s.source.name}: {kind} frames={s.frames.shape[0]} "
+            f"tilt={math.degrees(g.tilt):+.2f}deg "
+            f"depth={g.depth_start*1000:.2f}-{g.depth_end*1000:.2f}mm "
+            f"{extent}",
             file=sys.stderr,
         )
 
@@ -166,12 +245,18 @@ def main(argv: list[str] | None = None) -> int:
     basename = Path(args.prefix).name or out_path.name
     frames = compound_frames(sets, grid)
 
+    metadata = _build_metadata(
+        args.prefix, sets, paths, grid, width, height, fps, n_out, fill_height,
+    )
+
     if out_path.suffix.lower() == ".mp4":
         n = write_mp4(frames, out_path, fps=fps)
         print(f"mp4 fps {fps:.3f}: wrote {n} frames to {out_path}", file=sys.stderr)
+        json_path = out_path.with_suffix(".json")
     elif out_path.suffix.lower() == ".png":
         n = write_png_sequence(frames, out_path.parent)
         print(f"wrote {n} PNG frames to {out_path.parent}/", file=sys.stderr)
+        json_path = out_path.parent / f"{basename}.json"
     else:
         mp4_path = out_path / f"{basename}.mp4"
         n = write_mp4_and_pngs(frames, mp4_path, out_path, fps=fps)
@@ -180,6 +265,11 @@ def main(argv: list[str] | None = None) -> int:
             f"(mp4 fps {fps:.3f} -> {mp4_path.name}, plus frame_NNNNN.png)",
             file=sys.stderr,
         )
+        json_path = out_path / f"{basename}.json"
+
+    json_path.parent.mkdir(parents=True, exist_ok=True)
+    json_path.write_text(json.dumps(metadata, indent=2))
+    print(f"wrote metadata to {json_path}", file=sys.stderr)
     return 0
 
 

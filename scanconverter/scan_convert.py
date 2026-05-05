@@ -1,7 +1,7 @@
-"""Scan conversion for steered linear arrays.
+"""Scan conversion for steered linear arrays and curved (sector/curvilinear) arrays.
 
-Geometry model
---------------
+Linear (steered) geometry
+-------------------------
 Each beam k (k = 0..N_beams-1) originates at the probe surface at::
 
     x_k = origo_x + (k - (N_beams - 1) / 2) * beam_pitch
@@ -22,6 +22,32 @@ Inverse map (used for scan conversion). Given a Cartesian output point
     x_along_surf = x - origo_x - r * sin(tilt)        # x_k - origo_x
     beam_index  = x_along_surf / beam_pitch + (N_beams - 1) / 2
     sample_index = (r - depth_start) / dr
+
+Curved geometry (``geom.linear == 0``)
+--------------------------------------
+Used for both true sector probes and curvilinear (curved-linear) probes: in
+both, beams emanate from a common virtual apex at ``(origo_x, origo_y)``
+(typically behind the probe surface), fanning across a total angular aperture
+of ``width`` radians, centred on direction ``tilt`` measured from +y. Beam k
+is at angle::
+
+    theta_k = tilt + (k - (N_beams - 1) / 2) * dtheta,  dtheta = width/(N_beams-1)
+
+``depth_start``/``depth_end`` are depths measured from the *probe surface*
+(not from the apex). The apex sits behind the probe surface at radius
+``R_curve = hypot(origo_x, origo_y)``. A sample ``s`` along beam ``k`` is
+therefore at radius from the apex ``r = R_curve + depth_start + s * dr``,
+so::
+
+    x_phys = origo_x + r * sin(theta_k)
+    y_phys = origo_y + r * cos(theta_k)
+
+Inverse map::
+
+    r           = sqrt((x - origo_x)^2 + (y - origo_y)^2)
+    theta       = atan2(x - origo_x, y - origo_y)
+    beam_index  = (theta - tilt) / dtheta + (N_beams - 1) / 2
+    sample_index = (r - R_curve - depth_start) / dr
 
 The valid raw-domain region is ``0 <= beam_index <= N_beams - 1`` AND
 ``0 <= sample_index <= N_samples - 1``; everything else is outside the
@@ -58,16 +84,37 @@ class CartesianGrid:
 
 
 def _footprint_corners(g: Geometry) -> np.ndarray:
-    """Return the four physical corners (x, y) of one acquisition's footprint."""
-    half = g.width / 2.0
-    sx, cy = np.sin(g.tilt), np.cos(g.tilt)
+    """Return points on the boundary of one acquisition's physical footprint.
 
-    # corners at sample = depth_start (near) and depth_end (far),
-    # at beam = first (-half) and beam = last (+half).
+    For a linear (steered) array these are the four corners. For a curved
+    (sector / curvilinear) array they are the side-beam endpoints plus a
+    sampling of the far arc, so the bounding box correctly covers the
+    curved far edge.
+    """
+    if g.linear:
+        half = g.width / 2.0
+        sx, cy = np.sin(g.tilt), np.cos(g.tilt)
+        out = []
+        for r in (g.depth_start, g.depth_end):
+            for x_k in (g.origo_x - half, g.origo_x + half):
+                out.append((x_k + r * sx, g.origo_y + r * cy))
+        return np.asarray(out)
+
+    # curved (sector / curvilinear): beams fan out from the apex (origo) with
+    # angular half-width = width/2. depth_start/depth_end are measured from
+    # the probe surface (radius R_curve = distance from apex to probe surface),
+    # so the radii from the apex span [R_curve + depth_start, R_curve + depth_end].
+    # Sample the near and far arcs densely so the bounding box covers the full
+    # curved extent.
+    R_curve = float(np.hypot(g.origo_x, g.origo_y))
+    half = g.width / 2.0
+    thetas = g.tilt + np.linspace(-half, half, 64)
     out = []
-    for r in (g.depth_start, g.depth_end):
-        for x_k in (g.origo_x - half, g.origo_x + half):
-            out.append((x_k + r * sx, g.origo_y + r * cy))
+    for depth in (g.depth_start, g.depth_end):
+        r = R_curve + depth
+        xs = g.origo_x + r * np.sin(thetas)
+        ys = g.origo_y + r * np.cos(thetas)
+        out.extend(zip(xs, ys))
     return np.asarray(out)
 
 
@@ -111,15 +158,34 @@ def fill_height_grid(
 def _inverse_map(
     g: Geometry, X: np.ndarray, Y: np.ndarray
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """For each (x, y) return (beam_idx, sample_idx, in_bounds_mask)."""
-    sx, cy = np.sin(g.tilt), np.cos(g.tilt)
-    beam_pitch = g.width / (g.n_beams - 1)
+    """For each (x, y) return (beam_idx, sample_idx, in_bounds_mask).
+
+    Branches on ``g.linear``: linear/steered arrays use parallel beams tilted
+    off +y; sector arrays use beams fanning from the apex at ``(origo_x,
+    origo_y)`` over an angular aperture of ``width`` radians.
+    """
     dr = (g.depth_end - g.depth_start) / (g.n_samples - 1)
 
-    r = (Y - g.origo_y) / cy
-    x_along = X - g.origo_x - r * sx
-    beam_idx = x_along / beam_pitch + (g.n_beams - 1) / 2.0
-    sample_idx = (r - g.depth_start) / dr
+    if g.linear:
+        sx, cy = np.sin(g.tilt), np.cos(g.tilt)
+        beam_pitch = g.width / (g.n_beams - 1)
+        r = (Y - g.origo_y) / cy
+        x_along = X - g.origo_x - r * sx
+        beam_idx = x_along / beam_pitch + (g.n_beams - 1) / 2.0
+        sample_idx = (r - g.depth_start) / dr
+    else:
+        # curved (sector/curvilinear): r = distance from apex,
+        # theta = angle from +y axis. depth_start/depth_end are depths from
+        # the probe surface, so subtract the apex->probe-surface radius before
+        # converting to a sample index.
+        R_curve = float(np.hypot(g.origo_x, g.origo_y))
+        dx = X - g.origo_x
+        dy = Y - g.origo_y
+        r = np.hypot(dx, dy)
+        theta = np.arctan2(dx, dy)
+        dtheta = g.width / (g.n_beams - 1)
+        beam_idx = (theta - g.tilt) / dtheta + (g.n_beams - 1) / 2.0
+        sample_idx = (r - R_curve - g.depth_start) / dr
 
     mask = (
         (beam_idx >= 0) & (beam_idx <= g.n_beams - 1) &
