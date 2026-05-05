@@ -1,0 +1,22 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+
+# OS
+.DS_Store
+
+# Editors
+.vscode/
+.idea/
+
+# Scan-converter outputs (extracted from sampledata/*_raw_data.zip)
+sampledata/curved/
+sampledata/linear_compound/
+sampledata/video_*/
+
+# Misc
+*.log
+diff.png
